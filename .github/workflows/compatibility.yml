@@ -1,7 +1,15 @@
 name: Verify and sync LampAPI compatibility
 on:
   schedule:
-    - cron: '51 * * * *'
+    # GitHub can delay or drop a scheduled event. Avoid the top of the hour.
+    - cron: '17,47 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/compatibility.yml
+      - sync.mjs
+      - sync.test.mjs
+      - public-key.hex
   workflow_dispatch:
 
 permissions:
@@ -77,3 +85,16 @@ jobs:
             push origin HEAD:refs/heads/compatibility-feed
       - name: Read back the public signature, catalog and nine packs
         run: node sync.mjs check
+      - name: Record trigger and verification result
+        if: always()
+        env:
+          RESULT: ${{ job.status }}
+          REVISION: ${{ steps.plan.outputs.revision }}
+          CHANGED: ${{ steps.plan.outputs.changed }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          {
+            printf '## Compatibility check (%s)\n\n' "$RESULT"
+            printf 'Trigger `%s` %s\n\n' "$GITHUB_EVENT_NAME" "$SCHEDULE"
+            printf 'Upstream revision `%s`. Update required `%s`.\n' "${REVISION:-unknown}" "${CHANGED:-unknown}"
+          } >> "$GITHUB_STEP_SUMMARY"
