@@ -1,0 +1,79 @@
+name: Verify and sync LampAPI compatibility
+on:
+  schedule:
+    - cron: '51 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: compatibility-feed
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'zanescope/cca-lampapi' && github.event.repository.private == false && github.ref == 'refs/heads/main' && vars.LAMPAPI_COMPATIBILITY_PUBLISH == 'enabled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    environment: compatibility-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check out the reviewed public verifier and offline signer
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: zanescope/CCA-App-Manager
+          ref: 3cb24919cdba87671420a129b19e2e6e73630e6f
+          path: source
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            compatibility
+            mirror-kit/scripts
+      - name: Exercise validation with disposable inputs
+        run: node --test sync.test.mjs
+      - name: Prepare isolated directory
+        run: echo "FEED=$RUNNER_TEMP/lampapi-feed" >> "$GITHUB_ENV"
+      - name: Verify published parent, upstream signature and resources
+        id: plan
+        run: |
+          set -euo pipefail
+          mkdir "$FEED"
+          git init -q -b compatibility-feed "$FEED/repository"
+          git -C "$FEED/repository" remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          if git -C "$FEED/repository" ls-remote --exit-code --heads origin refs/heads/compatibility-feed; then
+            git -C "$FEED/repository" fetch --depth=1 --no-tags origin refs/heads/compatibility-feed
+            git -C "$FEED/repository" update-ref HEAD FETCH_HEAD
+            git -C "$FEED/repository" read-tree HEAD
+            git -C "$FEED/repository" show HEAD:compatibility.json > "$FEED/previous.json"
+          else
+            test "$?" = 2
+          fi
+          node sync.mjs plan
+      - name: Sign and verify the complete snapshot offline
+        if: steps.plan.outputs.changed == 'true'
+        env:
+          CCA_COMPATIBILITY_PKCS8: ${{ secrets.LAMPAPI_COMPATIBILITY_PKCS8 }}
+        run: node sync.mjs sign
+      - name: Append one immutable revision without tags
+        if: steps.plan.outputs.changed == 'true'
+        env:
+          REVISION: ${{ steps.plan.outputs.revision }}
+          PUSH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $REVISION =~ ^[1-9][0-9]*$ ]]
+          cd "$FEED/repository"
+          test -z "$(git ls-files -- "$REVISION")"
+          cp -R "$FEED/publish/$REVISION" .
+          cp "$FEED/publish/compatibility.json" .
+          git -c core.autocrlf=false add -f -- "$REVISION" compatibility.json
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Publish LampAPI compatibility r$REVISION"
+          git -c 'credential.helper=!f() { if test "$1" = get; then printf "username=x-access-token\\npassword=%s\\n" "$PUSH_TOKEN"; fi; }; f' \
+            push origin HEAD:refs/heads/compatibility-feed
+      - name: Read back the public signature, catalog and nine packs
+        run: node sync.mjs check
