@@ -2,7 +2,7 @@ name: Native disk image verification (temporary)
 on: workflow_dispatch
 permissions:
   contents: read
-concurrency: mac-check-311088fe
+concurrency: mac-check-311088fe-intel
 jobs:
   verify:
     if: github.repository == 'zanescope/cca-lampapi' && github.ref == 'refs/heads/main' && github.event.repository.private == false && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
@@ -11,9 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            arch: arm64
-          - os: macos-15-intel
+          - os: macos-26-intel
             arch: x86_64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 85
