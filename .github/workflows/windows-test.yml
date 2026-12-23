@@ -32,8 +32,8 @@ jobs:
             $file = "Antigravity-$v-windows-x64.exe"
             curl.exe --retry 3 -fsSL "https://github.com/zanescope/cca-app-mirror/releases/download/antigravity-desktop-$v/$file" -o $file
             if ($LASTEXITCODE -or (Get-FileHash $file).Hash -ne $versions[$v]) { throw 'Unexpected download' }
-            & 7z x -y "-o$v" $file | Out-Null
-            if ($LASTEXITCODE -or !(Test-Path "$v/resources/app.asar")) { throw 'Unexpected client layout' }
+            & 7z x -t7z -y "-o$v" $file | Out-Null
+            if ($LASTEXITCODE -or !(Test-Path "$v/resources/app.asar")) { throw "Unexpected client layout $v ($LASTEXITCODE)" }
             $sig = Get-AuthenticodeSignature "$v/Antigravity.exe"
             if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Google LLC') { throw 'Client trust check failed' }
             Write-Output "Verified client $v"
