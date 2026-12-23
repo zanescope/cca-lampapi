@@ -94,7 +94,17 @@ foreach($item in $all) {
   exit 0
  }
  if('${action}' -eq 'invoke' -and $type -match 'Button|MenuItem' -and $name.StartsWith('${match}')){
-  $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+  $provider=$null
+  if($item.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$provider)){
+    $provider.Invoke()
+  } elseif($item.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$provider)){
+    $provider.Expand()
+  } else {
+    Add-Type -AssemblyName System.Windows.Forms
+    $item.SetFocus()
+    if(!$item.Current.HasKeyboardFocus){throw 'Control not focused'}
+    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  }
   'DONE'
   exit 0
  }
