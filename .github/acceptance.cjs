@@ -84,6 +84,24 @@ async function ipc(cmd,args={}){
   if(!result?.ok)throw Error(cmd+' failed '+result?.code);
   return result.value;
 }
+function diagnostics(){
+  const code=`
+$p=Get-Process -Id ${child.pid}
+"Window handle $($p.MainWindowHandle)"
+Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'"|Where-Object ParentProcessId -eq ${child.pid}|ForEach-Object {
+  "WebView2 port argument: "+[bool]($_.CommandLine -match 'remote-debugging-port=')
+}
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$el=[Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+$el.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |ForEach-Object{
+ $s=$_.Current
+ if($s.Name -and $s.ControlType.ProgrammaticName -match 'Button|TabItem|MenuItem|RadioButton|CheckBox|Hyperlink'){ $s.ControlType.ProgrammaticName+' '+$s.Name.Substring(0,[Math]::Min(26,$s.Name.Length)) }
+}|Select-Object -First 35
+`;
+  const diag=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',code],{timeout:17000,encoding:'utf8',windowsHide:true});
+  console.log(diag.stdout?.slice(0,950));
+}
 async function start(label){
   const profile=path.join(dir,'profile-'+label);
   const probe=net.createServer();
@@ -93,20 +111,21 @@ async function start(label){
   let noted='',n=0;
   const proxy='http://127.0.0.1:'+gate.address().port;
   const env={...process.env,WEBVIEW2_USER_DATA_FOLDER:profile,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port+' --remote-debugging-address=127.0.0.1',HTTPS_PROXY:proxy,HTTP_PROXY:proxy,NO_PROXY:'localhost,127.0.0.1'};
-  child=spawn(process.env.WORKBENCH,[],{env,windowsHide:true,stdio:'ignore',cwd:dir});
+  child=spawn(process.env.WORKBENCH,[],{env,stdio:'ignore',cwd:dir});
   let url;
   await until('app '+label,async()=>{
-    if(++n%25===0) console.log('Waiting for the isolated WebView',fs.existsSync(profile),noted);
+    if(++n===15)diagnostics();
+    if(n%16===0) console.log('Waiting for the isolated WebView',fs.existsSync(profile),noted);
     let pages;
-    try {pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json()}catch{return false}
-    noted=pages.map(p=>p.type+' '+p.url.split('/').slice(0,3).join('/').slice(0,55)).join(',').slice(0,160);
+    try {pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json()}catch(e){noted='connection: '+(e.cause?.code||e.name);return false}
+    noted='targets '+pages.length+' '+pages.map(p=>p.type+' '+p.url.split('/').slice(0,3).join('/').slice(0,55)).join(',').slice(0,160);
     const target=pages.find(p=>p.type==='page'&&/^https?:\/\/tauri\.localhost\//.test(p.url));
     if(!target)return false;
     url=new URL(target.webSocketDebuggerUrl);
     assert(['localhost','127.0.0.1'].includes(url.hostname)&&+url.port===port&&url.pathname.startsWith('/devtools/page/'));
     url.hostname='127.0.0.1';
     return true;
-  });
+  },46);
   ws=new WebSocket(url);
   await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=()=>reject(Error('desktop view unavailable'))});
   ws.onmessage=event=>{
