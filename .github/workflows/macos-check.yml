@@ -1,0 +1,49 @@
+name: Optional native macOS acceptance
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  optional:
+    if: github.repository == 'zanescope/cca-lampapi' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      RUST_TEST_THREADS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: zanescope/CCA-App-Manager
+          ref: 434751fa3515232be9e96549cc6fbb57593c37e9
+          persist-credentials: false
+      - name: Prepare isolated local-only CLI fixtures
+        shell: bash
+        run: |
+          set -eu
+          uname -m
+          npm install --prefix "$RUNNER_TEMP/clients" --ignore-scripts --no-fund --no-audit @openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.357
+          root="$RUNNER_TEMP/clients/node_modules"
+          codex=$(find "$root/@openai" -type f -name codex | head -1)
+          claude=$(find "$root/@anthropic-ai" -type f -name claude | head -1)
+          test -x "$codex" && test -x "$claude"
+          echo "CCA_TEST_CODEX_BIN=$codex" >> "$GITHUB_ENV"
+          echo "CCA_TEST_CLAUDE_BIN=$claude" >> "$GITHUB_ENV"
+          dirname "$codex" >> "$GITHUB_PATH"
+      - name: Disposable Keychain entry
+        run: cargo test --locked -p connections --lib native_credential_store_roundtrips -- --ignored
+      - name: CLI route transitions and history through loopback only
+        if: always() && !cancelled()
+        run: cargo test --locked -p connections --test switch -- --ignored native_codex:: native_claude:: desktop_plugin_and_workbench_share_routes_and_code_history
+      - name: Local marketplace and sidebar
+        if: always() && !cancelled()
+        run: |
+          npm ci --no-fund --no-audit
+          cargo test --locked -p cca-app-manager --lib -- --ignored codex_cli_installs_and_removes codex_sidebar_cli_installs
+      - name: Native discovery
+        if: always() && !cancelled()
+        run: cargo test --locked -p workbench --test scan_timing -- --ignored
