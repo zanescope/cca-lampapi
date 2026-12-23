@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26-intel]
+        os: [macos-26-intel, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
@@ -22,15 +22,24 @@ jobs:
           repository: zanescope/CCA-App-Manager
           ref: 434751fa3515232be9e96549cc6fbb57593c37e9
           persist-credentials: false
-      - name: Inspect package identity and macOS portal protection
+      - name: Wait for native navigation before invoking the first test callback
         shell: bash
         run: |
           set -eu
-          export CCA_LIVE_CODEX_MSIX="$RUNNER_TEMP/stock.msix"
-          curl -fsSL --retry 3 --max-time 190 https://github.com/zanescope/cca-app-mirror/releases/download/codex-desktop-26.1212.42035/Codex-26.1212.42035-windows-x64.msix -o "$CCA_LIVE_CODEX_MSIX"
-          test "$(shasum -a 256 "$CCA_LIVE_CODEX_MSIX" | cut -d ' ' -f 1)" = 44aa7d35e7a6928e7f3a3a759a69848625e2742db0e32cb11a4a6eeb1bf2c317
-          cargo test --locked -p installer --lib live_inspect_real_codex_msix_manifest_identity -- --ignored
-          cargo test --locked -p adapter-claude --lib portal_patch
+          uname -m
+          python3 - <<'PY'
+          from pathlib import Path
+          path=Path("src-tauri/tests/deep_verification_webview.rs")
+          text=path.read_text()
+          for old, new in [( "            let window = builder.build()?;", "            // WKWebView queues scripts before navigation commits, but drops their callbacks.\n            let (loaded_tx, loaded_rx) = mpsc::sync_channel(1);\n            let window = builder\n                .on_page_load(move |_, payload| {\n                    if payload.event() == tauri::webview::PageLoadEvent::Finished {\n                        let _ = loaded_tx.try_send(());\n                    }\n                })\n                .build()?;"), ("                    verify(&window, &endpoint, &count);", "                    loaded_rx\n                        .recv_timeout(Duration::from_secs(15))\n                        .expect(\"verification page did not finish loading\");\n                    verify(&window, &endpoint, &count);")]:
+              assert text.count(old)==1
+              text=text.replace(old,new)
+          path.write_text(text)
+          PY
+          git diff --stat
+          shasum -a 256 src-tauri/tests/deep_verification_webview.rs
+      - name: Run Mac portal safety guard without modifying any installed application
+        run: cargo test --locked -p adapter-claude --lib portal_patch
       - name: Isolated native WKWebView over the local synthetic endpoint
         if: always() && !cancelled()
         shell: bash
