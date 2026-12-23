@@ -1,5 +1,6 @@
 name: Optional native macOS acceptance
-on: workflow_dispatch
+on:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -38,7 +39,8 @@ jobs:
         run: cargo test --locked -p connections --lib native_credential_store_roundtrips -- --ignored
       - name: CLI route transitions and history through loopback only
         if: always() && !cancelled()
-        run: cargo test --locked -p connections --test switch -- --ignored native_codex:: native_claude:: desktop_plugin_and_workbench_share_routes_and_code_history
+        run: |
+          cargo test --locked -p connections --test switch -- --ignored native_codex:: native_claude:: desktop_plugin_and_workbench_share_routes_and_code_history
       - name: Local marketplace and sidebar
         if: always() && !cancelled()
         run: |
