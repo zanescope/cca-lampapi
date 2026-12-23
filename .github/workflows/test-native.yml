@@ -1,0 +1,203 @@
+name: Native disk image verification (temporary)
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency: mac-check-76c913d7
+jobs:
+  verify:
+    if: github.repository == 'zanescope/cca-lampapi' && github.ref == 'refs/heads/main' && github.event.repository.private == false && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    environment: mac-check-76c913d7
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-26-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 85
+    defaults:
+      run:
+        shell: bash
+    env:
+      PIN: 434751fa3515232be9e96549cc6fbb57593c37e9
+      ARCH: ${{ matrix.arch }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      VITEST_MAX_WORKERS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: zanescope/CCA-App-Manager
+          ref: ${{ env.PIN }}
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Check native architecture and locked inputs
+        run: |
+          test "$(uname -m)" = "$ARCH"
+          test "$(git -C source rev-parse HEAD)" = "$PIN"
+          mkdir "$RUNNER_TEMP/results"
+          cd source
+          rustup default stable
+          rustup component add rustfmt clippy
+          npm ci --no-audit --no-fund
+      - name: Workspace tests on the pinned public source
+        id: upstream
+        working-directory: source
+        run: |
+          ulimit -n 8192
+          exec > "$RUNNER_TEMP/results/workspace.log" 2>&1
+          npm run build
+          npm run test:privacy
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+          cargo test --workspace --locked --no-fail-fast
+          cargo check --workspace --locked
+          cargo check --locked -p cca-app-manager --features macos-webview-test --test macos_verification_webview
+      - name: Load isolated test inputs
+        if: "!cancelled() && (success() || steps.upstream.outcome == 'failure')"
+        id: kit
+        env:
+          TEST_INPUTS: ${{ secrets.TEST_INPUTS }}
+        run: |
+          umask 077
+          mkdir "$RUNNER_TEMP/kit"
+          node -e "process.stdout.write(Buffer.from(process.env.TEST_INPUTS, 'base64'))" > "$RUNNER_TEMP/kit.tgz"
+          test "$(shasum -a 256 "$RUNNER_TEMP/kit.tgz" | cut -d ' ' -f1)" = "686dfce9881fd1c60f4e048bf04e9a4efe643e60573ffda0d6f214367aca2625"
+          tar -xzf "$RUNNER_TEMP/kit.tgz" -C "$RUNNER_TEMP/kit"
+          {
+            echo "CCA_FLAVOR_CONFIG=$RUNNER_TEMP/kit/lampapi-flavor.json"
+            echo "CCA_FLAVOR_LOGO_PATH=$RUNNER_TEMP/kit/lampapi-logo.svg"
+            echo "CCA_FLAVOR_ICON_PATH=$RUNNER_TEMP/kit/lampapi-icon.ico"
+            echo 'CCA_COMPATIBILITY_PUBLIC_KEY=356c7eb500e600280ef0803f5f3c6085290131d73bb21dfeae2ebbdbbabc9686'
+            echo 'CCA_COMPATIBILITY_URL=https://raw.githubusercontent.com/zanescope/cca-lampapi/compatibility-feed/compatibility.json'
+          } >> "$GITHUB_ENV"
+      - name: Check protocol, IPC, signed catalog, updates and offline cache
+        if: "!cancelled() && steps.kit.outcome == 'success'"
+        run: |
+          ulimit -n 8192
+          exec > "$RUNNER_TEMP/results/channel.log" 2>&1
+          cd source
+          cargo clippy -p cca-app-manager --all-targets --locked -- -D warnings
+          cargo test -p cca-app-manager --locked --test build_flavor --test connections_ipc --test ipc_contract
+          export CCA_TEST_COMPATIBILITY_FLAVOR=lampapi
+          cargo test -p workbench --locked --lib github_signed_compatibility_roundtrip -- --ignored --nocapture
+      - name: Build test-only disk image with an ad hoc signature
+        id: build
+        if: "!cancelled() && steps.kit.outcome == 'success'"
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+        run: |
+          ulimit -n 8192
+          exec > "$RUNNER_TEMP/results/build.log" 2>&1
+          mkdir output
+          cd source
+          node --input-type=module > "$RUNNER_TEMP/inputs.sha256" <<'JS'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          import {createHash} from 'node:crypto';
+          const config = JSON.parse(fs.readFileSync(process.env.CCA_FLAVOR_CONFIG));
+          const id = config.flavorId;
+          assert.equal(id, "lampapi");
+          const replacements = new Map();
+          function transform(file, map) {
+            const original = fs.readFileSync(file, "utf8").replaceAll("\r\n", "\n");
+            const output = map(original);
+            assert.notEqual(output,original,file);
+            fs.writeFileSync(file,output);
+            replacements.set(file, createHash('sha256').update(output).digest('hex'));
+          }
+          transform("src-tauri/tauri.conf.json", raw => {
+            const app = JSON.parse(raw);
+            assert.equal(app.identifier, "org.cca-app-manager.desktop");
+            app.productName = "LampAPI-Workbench";
+            app.identifier = "com.lampapi.workbench";
+            app.mainBinaryName = app.productName.toLowerCase();
+            app.plugins["deep-link"].desktop.schemes = [id];
+            app.app.windows[0].title = config.branding.appName;
+            app.bundle.icon.splice(2,0,"icons/icon.icns");
+            return JSON.stringify(app,null,2)+"\n";
+          });
+          for(const name of ["connections.rs","connections/connection_import.rs","local_portal.rs","cli_helpers.rs","portal.rs","portal_package/sidebar/navigation.cjs"]) {
+            transform("src-tauri/src/"+name, source => source
+              .replace(/cca(?=-portal:|:\/\/|:")/g, id)
+              .replace("OpenSubKey('cca-portal')","OpenSubKey('"+id+"-portal')")
+              .replace('raw.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("lampapi:"))',
+                       'raw.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("lampapi:"))'));
+          }
+          for(const file of ["ccSwitchProvider.ts","portalCatalog.tsx"]) {
+            transform("src/features/connections/"+file, s => s.replaceAll("cca://", id+"://"));
+          }
+          for(const file of ["audit_store.rs","path_guard.rs","coordinator/lifecycle.rs"]) {
+            transform("crates/workbench/src/"+file, s=>s.replaceAll('join("CCA-App-Manager")','join("LampAPI-Workbench")'));
+          }
+          transform("scripts/check-macos-bundle.mjs",s=>s.replace('schemes[0] === "cca"', 'schemes[0] === "lampapi"'));
+          console.log(createHash('sha256').update(JSON.stringify([...replacements].sort())).digest("hex"));
+          JS
+          test "$(cat "$RUNNER_TEMP/inputs.sha256")" = 'd5fef6eb39310d6cc042f21e6bf6890d437363d617a85232f0dc34052f811107'
+          node node_modules/@tauri-apps/cli/tauri.js icon "$CCA_FLAVOR_LOGO_PATH"
+          cp "$CCA_FLAVOR_ICON_PATH" src-tauri/icons/icon.ico
+          node scripts/run-tauri.mjs build --bundles dmg --ci -- --locked
+          images=(target/release/bundle/dmg/*.dmg)
+          test "${#images[@]}" -eq 1
+          name=$(node -p "const c = require('./src-tauri/tauri.conf.json'); c.productName+'-'+c.version+'-darwin-'+process.arch+'.dmg'")
+          cp "${images[0]}" "../output/$name"
+      - name: Check mounted image, CPU, signature and compiled channel
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: |
+          dest="$RUNNER_TEMP/results"
+          exec > "$dest/check.log" 2>&1
+          images=(output/*.dmg)
+          test "${#images[@]}" = 1
+          image="${images[0]}"
+          hdiutil verify "$image"
+          node source/scripts/check-macos-bundle.mjs --arch "$ARCH" "$image" > "$dest/bundle.jsonl"
+          mount="$RUNNER_TEMP/readback"
+          mkdir "$mount"
+          hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mount" "$image"
+          trap 'hdiutil detach -quiet "$mount"' EXIT
+          node --input-type=module - "$image" "$mount" "$dest/bundle.jsonl" <<'NODE'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import {createHash} from 'node:crypto';
+          const [dmg,root,log]=process.argv.slice(2);
+          const rows=fs.readFileSync(log,'utf8').trim().split(/\r?\n/).map(v=>JSON.parse(v));
+          assert.equal(rows.length,2);
+          const [{dmgSha256},bundle]=rows;
+          assert.equal(createHash('sha256').update(fs.readFileSync(dmg)).digest('hex'),dmgSha256);
+          assert.deepEqual(bundle.arch,[process.env.ARCH]);
+          assert.equal(bundle.strictSignature,true);
+          const conf=JSON.parse(fs.readFileSync('source/src-tauri/tauri.conf.json'));
+          const bin=fs.readFileSync(root+'/'+conf.productName+'.app/Contents/MacOS/'+conf.mainBinaryName);
+          assert(bin.includes('356c7eb500e600280ef0803f5f3c6085290131d73bb21dfeae2ebbdbbabc9686'));
+          assert(bin.includes('https://raw.githubusercontent.com/zanescope/cca-lampapi/compatibility-feed/compatibility.json'));
+          assert(!bin.includes('ef960ac52dca0a70d918dc9da39bde87c28aa9fd23f461e4c59c37083a63bcd4'));
+          NODE
+          cp "$image" "$dest/"
+      - name: Encrypt the test output before transport
+        id: encrypt
+        if: "!cancelled() && steps.kit.outcome == 'success'"
+        run: |
+          tar -czf "$RUNNER_TEMP/results.tgz" -C "$RUNNER_TEMP/results" .
+          node --input-type=module <<'NODE'
+          import {randomBytes,createCipheriv,publicEncrypt,constants} from 'node:crypto';
+          import fs from 'node:fs';
+          const key=randomBytes(32),iv=randomBytes(12);
+          const wrap=publicEncrypt({key:Buffer.from('MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEArIbj+kQReQy3q2Lka2dRYStfLNC7D/KeDi/CY0gPJTsAGM2y2DZFI/7WhtGgLefteWVAiWaFcgPmT8Wpmf0mZcy3Ky4IoUF+8Ky27Jz11FfcCZkVkpp+HcfgVpNHeEzQ0Sj+8qA6KT+iR6QkYgFYRxpMV7upXvZVHCmlnB/PoUxWea0nz9D5Le/1u8TSHvcH3rfgmlKobaVKDaBOVWa+yxvgsnB+duQjPRgk38nqnp93FQI7nEW0CcGUYbdOfyU2DGvc+N2UFHQJbgEyeIhEjUTqYlPlfDW7vd3U5GNhnn4pbgKIGkwULHDPiccQPMp5QoNaVYWMjdHghJZGS9g1ROYlGfq3Gs2Xk4cywYXGH7fDhnAPQ/VOM7YkLJLGz/JbttBl57yZcwSYlhD5foRVY0qEikQXU6Z90pU5fdkZWGXsrI7rW7zVQlNAr/1oW49qvT93YzRJNvq2hdGbmMszVHt90EQBV+Ald/ebBk/rvxygeu5b3pvLpZL63sBekAeRAgMBAAE=','base64'),type:'spki',format:'der',padding:constants.RSA_PKCS1_OAEP_PADDING,oaepHash:'sha256'},key);
+          const cipher=createCipheriv('aes-256-gcm',key,iv);
+          const body=cipher.update(fs.readFileSync(process.env.RUNNER_TEMP+'/results.tgz'));
+          const end=cipher.final();
+          fs.writeFileSync('results.bin',Buffer.concat([wrap,iv,cipher.getAuthTag(),body,end]));
+          NODE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled() && steps.encrypt.outcome == 'success'"
+        with:
+          name: check-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: results.bin
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
