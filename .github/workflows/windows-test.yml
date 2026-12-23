@@ -1,0 +1,66 @@
+name: Isolated Windows installer acceptance
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'zanescope/cca-lampapi' && github.ref == 'refs/heads/main' && github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 24
+    environment: win-check-434751f
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [setup.exe, msi]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare verified client versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = "$env:RUNNER_TEMP/client-test"
+          New-Item -ItemType Directory $dir | Out-Null
+          Set-Location $dir
+          $versions = @{
+            '2.40.0' = '303a0ba884ff7d4ca9b286f792e52b1a0a31cbf2da6389f5d50301f6ef24cd40'
+            '2.41.3' = '1771ecc8581d98149a490ba0602afbd772009c3a761420d106a4bd6a53a5bf3f'
+          }
+          foreach ($v in $versions.Keys) {
+            $file = "Antigravity-$v-windows-x64.exe"
+            curl.exe --retry 3 -fsSL "https://github.com/zanescope/cca-app-mirror/releases/download/antigravity-desktop-$v/$file" -o $file
+            if ($LASTEXITCODE -or (Get-FileHash $file).Hash -ne $versions[$v]) { throw 'Unexpected download' }
+            & 7z x -y "-o$v" $file | Out-Null
+            if ($LASTEXITCODE -or !(Test-Path "$v/resources/app.asar")) { throw 'Unexpected client layout' }
+            $sig = Get-AuthenticodeSignature "$v/Antigravity.exe"
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Google LLC') { throw 'Client trust check failed' }
+            Write-Output "Verified client $v"
+          }
+      - name: Retrieve authenticated test input
+        env:
+          SEALED: ${{ secrets.TEST_INSTALLERS }}
+        run: node .github/acceptance.cjs receive ${{ matrix.format }}
+      - name: Install on a fresh Windows host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fmt = '${{ matrix.format }}'
+          $file = "$env:RUNNER_TEMP\client-test\test.$fmt"
+          if ($fmt -eq 'msi') {
+            $p = Start-Process msiexec.exe -ArgumentList "/i `"$file`" /qn /norestart" -WindowStyle Hidden -PassThru -Wait
+          } else {
+            $p = Start-Process -FilePath $file -ArgumentList '/S' -PassThru -WindowStyle Hidden -Wait
+          }
+          if ($p.ExitCode -ne 0) {throw "Installer exit $($p.ExitCode)"}
+          $dir = @($env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)}) | ForEach-Object {Join-Path $_ 'LampAPI-Workbench/lampapi-workbench.exe'}
+          $app = @($dir | Where-Object {Test-Path $_})
+          if ($app.Count -ne 1) {throw 'Expected one native installation'}
+          $sha = if ($fmt -eq 'msi') { '05658f0d0fb291dbc06425d62a45f671c6ea6bc28b6bfca5e8e380c582acc0a7' } else { 'd2f8c0765bcccfacafd01fbde8993b779b5fbf9ac41b357e7e5c0fd23e4942e0' }
+          if ((Get-FileHash $app[0]).Hash -ne $sha) { throw 'Installed executable differs' }
+          if (!(Test-Path 'Registry::HKEY_CLASSES_ROOT\lampapi\shell\open\command')) {throw 'Missing protocol registration'}
+          "WORKBENCH=$($app[0])" >> $env:GITHUB_ENV
+          Write-Output "Verified installer, installed binary and scheme for $fmt"
+      - name: Observe real automatic recovery and byte-exact undo
+        run: node .github/acceptance.cjs run ${{ matrix.format }}
