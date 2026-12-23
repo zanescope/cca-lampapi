@@ -86,18 +86,21 @@ async function ipc(cmd,args={}){
 }
 async function start(label){
   const profile=path.join(dir,'profile-'+label);
-  const file=path.join(profile,'EBWebView','DevToolsActivePort');
+  const probe=net.createServer();
+  await new Promise(resolve=>probe.listen(0,'127.0.0.1',resolve));
+  const port=probe.address().port;
+  await new Promise(resolve=>probe.close(resolve));
+  let noted='',n=0;
   const proxy='http://127.0.0.1:'+gate.address().port;
-  const env={...process.env,WEBVIEW2_USER_DATA_FOLDER:profile,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port=0',HTTPS_PROXY:proxy,HTTP_PROXY:proxy,NO_PROXY:'localhost,127.0.0.1'};
+  const env={...process.env,WEBVIEW2_USER_DATA_FOLDER:profile,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port+' --remote-debugging-address=127.0.0.1',HTTPS_PROXY:proxy,HTTP_PROXY:proxy,NO_PROXY:'localhost,127.0.0.1'};
   child=spawn(process.env.WORKBENCH,[],{env,windowsHide:true,stdio:'ignore',cwd:dir});
   let url;
   await until('app '+label,async()=>{
-    if(!fs.existsSync(file))return false;
-    const port=Number(fs.readFileSync(file,'utf8').split(/\r?\n/)[0]);
-    if(!Number.isInteger(port)||port<=1024||port>65535)return false;
+    if(++n%25===0) console.log('Waiting for the isolated WebView',fs.existsSync(profile),noted);
     let pages;
     try {pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json()}catch{return false}
-    const target=pages.find(p=>p.type==='page'&&p.url.startsWith('http://tauri.localhost/'));
+    noted=pages.map(p=>p.type+' '+p.url.split('/').slice(0,3).join('/').slice(0,55)).join(',').slice(0,160);
+    const target=pages.find(p=>p.type==='page'&&/^https?:\/\/tauri\.localhost\//.test(p.url));
     if(!target)return false;
     url=new URL(target.webSocketDebuggerUrl);
     assert(['localhost','127.0.0.1'].includes(url.hostname)&&+url.port===port&&url.pathname.startsWith('/devtools/page/'));
