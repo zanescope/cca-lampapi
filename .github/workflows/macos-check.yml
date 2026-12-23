@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26-intel]
+        os: [macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
@@ -27,11 +27,17 @@ jobs:
         run: |
           set -eu
           uname -m
+          real=$(cd "$RUNNER_TEMP" && pwd -P)
+          mkdir -p "$real/native-tmp"
+          echo "TMPDIR=$real/native-tmp" >> "$GITHUB_ENV"
           npm install --prefix "$RUNNER_TEMP/clients" --ignore-scripts --no-fund --no-audit @openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.357
           root="$RUNNER_TEMP/clients/node_modules"
           codex=$(find "$root/@openai" -type f -name codex | head -1)
           claude=$(find "$root/@anthropic-ai" -type f -name claude | head -1)
-          test -x "$codex" && test -x "$claude"
+          test -x "$codex"
+          test -x "$claude"
+          "$codex" --version
+          "$claude" --version
           echo "CCA_TEST_CODEX_BIN=$codex" >> "$GITHUB_ENV"
           echo "CCA_TEST_CLAUDE_BIN=$claude" >> "$GITHUB_ENV"
           dirname "$codex" >> "$GITHUB_PATH"
@@ -46,6 +52,23 @@ jobs:
         run: |
           npm ci --no-fund --no-audit
           cargo test --locked -p cca-app-manager --lib -- --ignored codex_cli_installs_and_removes codex_sidebar_cli_installs
+      - name: Local editor extension roundtrip
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          set -eu
+          arch=$(uname -m)
+          if [ "$arch" = arm64 ]; then suffix=darwin-arm64; else suffix=darwin; fi
+          curl -fsSL --retry 2 "https://update.code.visualstudio.com/api/update/$suffix/stable/latest" -o "$RUNNER_TEMP/vscode.json"
+          export INFO="$RUNNER_TEMP/vscode.json"
+          url=$(node -p 'let u=new URL(require(process.env.INFO).url);if(u.hostname!=="vscode.download.prss.microsoft.com" ||u.protocol!=="https:") throw Error("unexpected source");u.href')
+          hash=$(node -p 'require(process.env.INFO).sha256hash')
+          curl --max-time 180 -fsSL --retry 2 "$url" -o "$RUNNER_TEMP/code.zip"
+          test "$(shasum -a 256 "$RUNNER_TEMP/code.zip" | cut -d ' ' -f 1)" = "$hash"
+          ditto -x -k "$RUNNER_TEMP/code.zip" "$RUNNER_TEMP/editor"
+          export CCA_TEST_EDITOR_APP_ROOT="$RUNNER_TEMP/editor/Visual Studio Code.app"
+          export CCA_TEST_EDITOR_CLI="$CCA_TEST_EDITOR_APP_ROOT/Contents/Resources/app/bin/code"
+          cargo test --locked -p cca-app-manager --lib real_editor_cli_installs -- --ignored
       - name: Native discovery
         if: always() && !cancelled()
         run: cargo test --locked -p workbench --test scan_timing -- --ignored
