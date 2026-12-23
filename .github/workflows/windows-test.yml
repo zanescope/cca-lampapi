@@ -25,7 +25,7 @@ jobs:
           New-Item -ItemType Directory $dir | Out-Null
           Set-Location $dir
           $versions = @{
-            '2.40.0' = '303a0ba884ff7d4ca9b286f792e52b1a0a31cbf2da6389f5d50301f6ef24cd40'
+            '2.43.0' = '828623bfa7abcf536e19dfc695cc586e05b50552138cc5b2c9ea1f2bc6f5c3b8'
             '2.41.3' = '1771ecc8581d98149a490ba0602afbd772009c3a761420d106a4bd6a53a5bf3f'
           }
           foreach ($v in $versions.Keys) {

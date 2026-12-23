@@ -166,7 +166,7 @@ async function main(){
   assert(!fs.existsSync(shared),'profile already initialized');
   assert(!fs.existsSync(root),'existing client');
   fs.mkdirSync(path.dirname(root),{recursive:true});
-  fs.cpSync(path.join(dir,'2.40.0'),root,{recursive:true,errorOnExist:true,force:false});
+  fs.cpSync(path.join(dir,'2.41.3'),root,{recursive:true,errorOnExist:true,force:false});
   const original=digest(asar);
   const cache=()=>fs.existsSync(shared)&&fs.readdirSync(shared).filter(f=>f.startsWith('compatibility-')).some(f=>fs.existsSync(path.join(shared,f,'active.json')));
   await start('empty');
@@ -183,7 +183,7 @@ async function main(){
   await visible('配置插件已安装');
   await stop();
   fs.renameSync(root,path.join(path.dirname(root),'previous'));
-  fs.cpSync(path.join(dir,'2.41.3'),root,{recursive:true,errorOnExist:true,force:false});
+  fs.cpSync(path.join(dir,'2.43.0'),root,{recursive:true,errorOnExist:true,force:false});
   const stock=digest(asar);
   assert.notEqual(stock,original);
   await start('upgraded offline');
