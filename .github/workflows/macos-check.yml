@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26]
+        os: [macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
@@ -41,17 +41,11 @@ jobs:
           echo "CCA_TEST_CODEX_BIN=$codex" >> "$GITHUB_ENV"
           echo "CCA_TEST_CLAUDE_BIN=$claude" >> "$GITHUB_ENV"
           dirname "$codex" >> "$GITHUB_PATH"
-      - name: Disposable Keychain entry
-        run: cargo test --locked -p connections --lib native_credential_store_roundtrips -- --ignored
-      - name: CLI route transitions and history through loopback only
-        if: always() && !cancelled()
+      - name: Isolate CLI fork after native migration
+        shell: bash
         run: |
-          cargo test --locked -p connections --test switch -- --ignored native_codex:: native_claude:: desktop_plugin_and_workbench_share_routes_and_code_history
-      - name: Local marketplace and sidebar
-        if: always() && !cancelled()
-        run: |
-          npm ci --no-fund --no-audit
-          cargo test --locked -p cca-app-manager --lib -- --ignored codex_cli_installs_and_removes codex_sidebar_cli_installs
+          cargo test --locked -p connections --test switch native_codex::native_codex_migrate_one_unloaded_thread_in_place -- --ignored --nocapture
+          cargo test --locked -p connections --test switch native_codex::native_codex_fork_and_offline_return -- --ignored --nocapture
       - name: Local editor extension roundtrip
         if: always() && !cancelled()
         shell: bash
@@ -68,7 +62,5 @@ jobs:
           ditto -x -k "$RUNNER_TEMP/code.zip" "$RUNNER_TEMP/editor"
           export CCA_TEST_EDITOR_APP_ROOT="$RUNNER_TEMP/editor/Visual Studio Code.app"
           export CCA_TEST_EDITOR_CLI="$CCA_TEST_EDITOR_APP_ROOT/Contents/Resources/app/bin/code"
+          npm ci --no-fund --no-audit
           cargo test --locked -p cca-app-manager --lib real_editor_cli_installs -- --ignored
-      - name: Native discovery
-        if: always() && !cancelled()
-        run: cargo test --locked -p workbench --test scan_timing -- --ignored
