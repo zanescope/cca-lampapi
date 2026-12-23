@@ -22,45 +22,52 @@ jobs:
           repository: zanescope/CCA-App-Manager
           ref: 434751fa3515232be9e96549cc6fbb57593c37e9
           persist-credentials: false
-      - name: Prepare isolated local-only CLI fixtures
+      - name: Verify and read public client archives without executing clients
         shell: bash
         run: |
-          set -eu
-          uname -m
-          real=$(cd "$RUNNER_TEMP" && pwd -P)
-          mkdir -p "$real/native-tmp"
-          echo "TMPDIR=$real/native-tmp" >> "$GITHUB_ENV"
-          npm install --prefix "$RUNNER_TEMP/clients" --ignore-scripts --no-fund --no-audit @openai/codex@0.180.0 @anthropic-ai/claude-code@2.1.357
-          root="$RUNNER_TEMP/clients/node_modules"
-          codex=$(find "$root/@openai" -type f -name codex | head -1)
-          claude=$(find "$root/@anthropic-ai" -type f -name claude | head -1)
-          test -x "$codex"
-          test -x "$claude"
-          "$codex" --version
-          "$claude" --version
-          echo "CCA_TEST_CODEX_BIN=$codex" >> "$GITHUB_ENV"
-          echo "CCA_TEST_CLAUDE_BIN=$claude" >> "$GITHUB_ENV"
-          dirname "$codex" >> "$GITHUB_PATH"
-      - name: Isolate CLI fork after native migration
-        shell: bash
+          set -euo pipefail
+          root="$RUNNER_TEMP/stock"
+          mkdir "$root"
+          cd "$root"
+          if ! command -v 7zz && ! command -v 7z; then HOMEBREW_NO_AUTO_UPDATE=1 brew install 7zip; fi
+          seven=$(command -v 7zz || command -v 7z)
+          fetch() {
+            curl -fLsS --retry 3 --max-time 190 "https://github.com/zanescope/cca-app-mirror/releases/download/$1" -o "$2"
+            echo "$3  $2" | shasum -a 256 -c -
+          }
+          fetch antigravity-desktop-2.40.0/Antigravity-2.40.0-windows-x64.exe google.exe 303a0ba884ff7d4ca9b286f792e52b1a0a31cbf2da6389f5d50301f6ef24cd40
+          "$seven" x -t7z -so -r google.exe app.asar > ag.asar
+          fetch codex-desktop-26.1212.42035/Codex-26.1212.42035-windows-x64.msix openai.msix 44aa7d35e7a6928e7f3a3a759a69848625e2742db0e32cb11a4a6eeb1bf2c317
+          "$seven" x -so -tzip openai.msix app/resources/app.asar > codex.asar
+          "$seven" x -so -tzip openai.msix app/resources/webview.asar > webview.asar
+          fetch claude-desktop-19.9903.1/Claude-19.9903.1-windows-x64.exe anthropic.exe c52a69008ba59870ccfd2dd04f85b129ce88ed9e87fb9a8c95c50f4e71c4569f
+          "$seven" x -so -r anthropic.exe '*-full.nupkg' > client.nupkg
+          for entry in Claude.exe app.asar ion-dist.asar;do
+            "$seven" x -so -r -tzip -ssc- client.nupkg "$entry" > "$entry"
+            test -s "$entry"
+          done
+          shasum -a 256 *.asar
+          cp app.asar primary_asar.bak
+          cp ion-dist.asar secondary_asar.bak
+          {
+            echo "CCA_AG_ASAR=$root/ag.asar"
+            echo "CCA_TEST_ANTIGRAVITY_ASAR=$root/ag.asar"
+            echo "CCA_CLAUDE_DIR=$root"
+            echo "CCA_CLAUDE_BACKUP=$root"
+            echo "CCA_TEST_CLAUDE_ASAR=$root/app.asar"
+            echo "CCA_TEST_CLAUDE_EXE=$root/Claude.exe"
+            echo "CCA_CODEX_ASAR=$root/codex.asar"
+            echo "CCA_CODEX_WEBVIEW_ASAR=$root/webview.asar"
+            echo "CCA_LIVE_CODEX_MSIX=$root/openai.msix"
+          } >> "$GITHUB_ENV"
+      - name: Stock renderer locale modules
         run: |
-          cargo test --locked -p connections --test switch native_codex::native_codex_migrate_one_unloaded_thread_in_place -- --ignored --nocapture
-          cargo test --locked -p connections --test switch native_codex::native_codex_fork_and_offline_return -- --ignored --nocapture
-      - name: Local editor extension roundtrip
-        if: always() && !cancelled()
-        shell: bash
-        run: |
-          set -eu
-          arch=$(uname -m)
-          if [ "$arch" = arm64 ]; then suffix=darwin-arm64; else suffix=darwin; fi
-          curl -fsSL --retry 2 "https://update.code.visualstudio.com/api/update/$suffix/stable/latest" -o "$RUNNER_TEMP/vscode.json"
-          export INFO="$RUNNER_TEMP/vscode.json"
-          url=$(node -p 'let u=new URL(require(process.env.INFO).url);if(u.hostname!=="vscode.download.prss.microsoft.com" ||u.protocol!=="https:") throw Error("unexpected source");u.href')
-          hash=$(node -p 'require(process.env.INFO).sha256hash')
-          curl --max-time 180 -fsSL --retry 2 "$url" -o "$RUNNER_TEMP/code.zip"
-          test "$(shasum -a 256 "$RUNNER_TEMP/code.zip" | cut -d ' ' -f 1)" = "$hash"
-          ditto -x -k "$RUNNER_TEMP/code.zip" "$RUNNER_TEMP/editor"
-          export CCA_TEST_EDITOR_APP_ROOT="$RUNNER_TEMP/editor/Visual Studio Code.app"
-          export CCA_TEST_EDITOR_CLI="$CCA_TEST_EDITOR_APP_ROOT/Contents/Resources/app/bin/code"
           npm ci --no-fund --no-audit
-          cargo test --locked -p cca-app-manager --lib real_editor_cli_installs -- --ignored
+          node --test scripts/test-codex-renderer.mjs
+      - name: Original portal patches and file identities
+        if: always() && !cancelled() && env.CCA_LIVE_CODEX_MSIX != ''
+        run: |
+          cargo test --locked -p adapter-antigravity -p adapter-claude -p installer --lib -- --ignored real_stock_ live_inspect_real_codex_msix_manifest_identity
+      - name: Localization from three real archives and clean backup pair
+        if: always() && !cancelled() && env.CCA_LIVE_CODEX_MSIX != ''
+        run: cargo test --locked -p workbench --test release_localization -- --ignored
