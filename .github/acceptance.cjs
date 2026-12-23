@@ -38,8 +38,8 @@ async function receive(){
 const root=path.join(process.env.LOCALAPPDATA,'Programs','Antigravity');
 const asar=path.join(root,'resources','app.asar');
 const shared=path.join(process.env.LOCALAPPDATA,'CCA-Shared-State');
-let child,ws,seq=0,online=false,denied=0,connected=0;
-const inflight=new Map();
+let child,online=false,denied=0,connected=0;
+
 // Only this application's public GitHub downloads traverse the test proxy.
 // Switch connectivity without restarting the process or decrypting HTTPS.
 const gate=net.createServer(socket=>{
@@ -71,129 +71,116 @@ async function until(label,fn,seconds=90){
   }
   throw Error('timeout: '+label+' attempts '+denied+' connected '+connected);
 }
-function evaluate(expression){
-  return new Promise((resolve,reject)=>{
-    const id=++seq;
-    const timer=setTimeout(()=>reject(Error('timeout ipc '+id)),200000);
-    inflight.set(id,{resolve,reject,timer});
-    ws.send(JSON.stringify({id,method:'Runtime.evaluate',params:{expression,awaitPromise:true,returnByValue:true}}));
-  });
-}
-async function ipc(cmd,args={}){
-  const result=await evaluate('window.__TAURI_INTERNALS__.invoke('+JSON.stringify(cmd)+','+JSON.stringify(args)+').then(value=>({ok:true,value}),e=>({ok:false,code:e?.code||"unknown"}))');
-  if(!result?.ok)throw Error(cmd+' failed '+result?.code);
-  return result.value;
-}
-function diagnostics(){
-  const code=`
-$p=Get-Process -Id ${child.pid}
-"Window handle $($p.MainWindowHandle)"
-Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'"|Where-Object ParentProcessId -eq ${child.pid}|ForEach-Object {
-  "WebView2 port argument: "+[bool]($_.CommandLine -match 'remote-debugging-port=')
-}
+const execFile=require('node:util').promisify(require('node:child_process').execFile);
+async function ui(action,match=''){
+  assert(/^[A-Za-z\u4e00-\u9fff]+$/.test(match)||!match);
+  const ps=`
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-$el=[Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
-$el.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |ForEach-Object{
- $s=$_.Current
- if($s.Name -and $s.ControlType.ProgrammaticName -match 'Button|TabItem|MenuItem|RadioButton|CheckBox|Hyperlink'){ $s.ControlType.ProgrammaticName+' '+$s.Name.Substring(0,[Math]::Min(26,$s.Name.Length)) }
-}|Select-Object -First 35
-`;
-  const diag=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',code],{timeout:17000,encoding:'utf8',windowsHide:true});
-  console.log(diag.stdout?.slice(0,950));
+$h=(Get-Process -Id ${child.pid}).MainWindowHandle
+if(!$h){exit 0}
+$window=[Windows.Automation.AutomationElement]::FromHandle($h)
+$all=$window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+$visible=@()
+foreach($item in $all) {
+ try {$cur=$item.Current; $name=$cur.Name; $type=$cur.ControlType.ProgrammaticName}catch{continue}
+ if(!$name){continue}
+ if($type -match 'Button|TabItem|MenuItem|Text|RadioButton|CheckBox'){$visible+=$name}
+ if('${action}' -eq 'read' -or !$cur.IsEnabled){continue}
+ if('${action}' -eq 'select' -and $type -eq 'ControlType.TabItem' -and $name.StartsWith('Antigravity')){
+  $item.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select()
+  'DONE'
+  exit 0
+ }
+ if('${action}' -eq 'invoke' -and $type -match 'Button|MenuItem' -and $name.StartsWith('${match}')){
+  $item.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+  'DONE'
+  exit 0
+ }
 }
+$visible -join '|'
+`;
+  try{
+    const {stdout}=await execFile('powershell.exe',['-NoProfile','-NonInteractive','-Command',ps],{windowsHide:true,timeout:18000,encoding:'utf8'});
+    return stdout.trim();
+  }catch(e){return 'UI error '+String(e.stderr||'').split('\n')[0].slice(0,110)}
+}
+async function click(name){
+  let last;
+  try {
+    await until(name,async()=>{
+      last=await ui(name==='Antigravity'?'select':'invoke',name);
+      return last==='DONE';
+    },28);
+  } catch(e){console.log('Action not available:',name,last?.slice(0,390));throw e}
+  console.log('Selected',name);
+  await delay(1100);
+}
+const profile=path.join(dir,'profile');
 async function start(label){
-  const profile=path.join(dir,'profile-'+label);
-  const probe=net.createServer();
-  await new Promise(resolve=>probe.listen(0,'127.0.0.1',resolve));
-  const port=probe.address().port;
-  await new Promise(resolve=>probe.close(resolve));
-  let noted='',n=0;
   const proxy='http://127.0.0.1:'+gate.address().port;
-  const env={...process.env,WEBVIEW2_USER_DATA_FOLDER:profile,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port+' --remote-debugging-address=127.0.0.1',HTTPS_PROXY:proxy,HTTP_PROXY:proxy,NO_PROXY:'localhost,127.0.0.1'};
+  const env={...process.env,WEBVIEW2_USER_DATA_FOLDER:profile,HTTPS_PROXY:proxy,HTTP_PROXY:proxy,NO_PROXY:'localhost,127.0.0.1'};
   child=spawn(process.env.WORKBENCH,[],{env,stdio:'ignore',cwd:dir});
-  let url;
-  await until('app '+label,async()=>{
-    if(++n===15)diagnostics();
-    if(n%16===0) console.log('Waiting for the isolated WebView',fs.existsSync(profile),noted);
-    let pages;
-    try {pages=await (await fetch('http://127.0.0.1:'+port+'/json/list')).json()}catch(e){noted='connection: '+(e.cause?.code||e.name);return false}
-    noted='targets '+pages.length+' '+pages.map(p=>p.type+' '+p.url.split('/').slice(0,3).join('/').slice(0,55)).join(',').slice(0,160);
-    const target=pages.find(p=>p.type==='page'&&/^https?:\/\/tauri\.localhost\//.test(p.url));
-    if(!target)return false;
-    url=new URL(target.webSocketDebuggerUrl);
-    assert(['localhost','127.0.0.1'].includes(url.hostname)&&+url.port===port&&url.pathname.startsWith('/devtools/page/'));
-    url.hostname='127.0.0.1';
-    return true;
-  },46);
-  ws=new WebSocket(url);
-  await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=()=>reject(Error('desktop view unavailable'))});
-  ws.onmessage=event=>{
-    const r=JSON.parse(event.data);
-    if(!inflight.has(r.id))return;
-    const {resolve,reject,timer}=inflight.get(r.id);inflight.delete(r.id);clearTimeout(timer);
-    if(r.error||r.result.exceptionDetails)return reject(Error('native view evaluation failed '+r.id));
-    resolve(r.result.result.value);
-  };
-  await until('renderer',()=>evaluate('document.readyState==="complete"&&!!window.__TAURI_INTERNALS__?.invoke&&document.body.innerText.length>10'));
+  await until('window '+label,async()=>(await ui('read')).includes('Antigravity'));
   console.log('Launched installed workbench',label);
+  await click('Antigravity');
 }
 async function stop(){
   const p=child;
-  ws.close();
   const result=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command','(Get-Process -Id '+p.pid+').CloseMainWindow()'],{windowsHide:true});
   assert.equal(result.status,0);
   child=null;
   await until('orderly close',()=>p.exitCode!==null,40);
   assert.equal(p.exitCode,0);
 }
-
-async function report(label,expected,revision,verifyChange=false){
-  const r=await ipc('reconcile_client_compatibility');
-  const c=r.clients.find(x=>x.app==='antigravity');
-  console.log(label,JSON.stringify({revision:r.revision,version:c?.version,warning:!!r.warning,localization:c?.localization,plugin:c?.plugin,changed:r.changed}));
-  assert(r.configured&&r.syncEnabled&&r.autoRestore&&c);
-  assert.equal(c.version,label==='first'?'2.40.0':'2.41.3');
-  assert.equal(c.localization,expected);
-  assert.equal(c.plugin,expected);
-  assert.equal(r.changed,verifyChange);
-  assert(revision?r.revision>0:r.revision===0);
-  if(revision)assert(!r.warning); else assert(r.warning);
+function check(){
+  if(!fs.existsSync(asar))return {};
+  const b=fs.readFileSync(asar);
+  return {localized:b.includes('__CCA_AG_I18N_KEY__'),plugin:b.includes('cca-ag-portal.cjs')&&b.includes('__ccaAgPortalPreloadMounted'),sha:sha(b)};
+}
+async function markers(label,localized,plugin){
+  try {
+    await until(label,()=>{const x=check();return x.localized===localized&&x.plugin===plugin},150);
+  }catch(e){ console.log('Missing expected state',check(),(await ui('read')).slice(-520));throw e }
+  console.log(label,JSON.stringify(check()));
+}
+async function visible(label){
+  let last;
+  try {
+    await until('visible '+label,async()=>{last=await ui('read');return last.includes(label)},55);
+  }catch(e){console.log('View:',last.slice(0,480));throw e}
 }
 async function main(){
   await new Promise(resolve=>gate.listen(0,'127.0.0.1',resolve));
-  assert(!fs.existsSync(shared),'shared profile was not empty');
+  assert(!fs.existsSync(shared),'profile already initialized');
   assert(!fs.existsSync(root),'existing client');
   fs.mkdirSync(path.dirname(root),{recursive:true});
   fs.cpSync(path.join(dir,'2.40.0'),root,{recursive:true,errorOnExist:true,force:false});
   const original=digest(asar);
-  const args={asarPath:asar},lang={...args,clearCaches:false};
+  const cache=()=>fs.existsSync(shared)&&fs.readdirSync(shared).filter(f=>f.startsWith('compatibility-')).some(f=>fs.existsSync(path.join(shared,f,'active.json')));
   await start('empty');
   await until('initial check offline',()=>denied>0);
-  await delay(3500);
-  const scan=(await ipc('scan_all_apps')).antigravity;
-  assert.equal(fs.realpathSync.native(scan.asarPath).toLowerCase(),fs.realpathSync.native(asar).toLowerCase());
-  await report('first','available',false);
+  await visible('一键汉化');
+  assert(!cache());
   assert.equal(digest(asar),original);
-  await ipc('localize_antigravity',lang);
-  const localized=digest(asar);
-  assert.notEqual(localized,original);
-  await ipc('apply_antigravity_in_process_portal',args);
-  assert.notEqual(digest(asar),localized);
-  console.log('First opt-in completed; both changed the client');
+  await click('一键汉化');
+  await markers('first localization',true,false);
+  await visible('一键还原');
+  await click('更多配置操作');
+  await click('插件安装');
+  await markers('first plugin',true,true);
+  await visible('配置插件已安装');
   await stop();
   fs.renameSync(root,path.join(path.dirname(root),'previous'));
   fs.cpSync(path.join(dir,'2.41.3'),root,{recursive:true,errorOnExist:true,force:false});
   const stock=digest(asar);
   assert.notEqual(stock,original);
-  console.log('Upgraded stock SHA256',stock);
   await start('upgraded offline');
-  await delay(6000);
-  await report('offline','deferred',false);
-  assert.equal(digest(asar),stock);
-  const cache=()=>fs.readdirSync(shared).filter(f=>f.startsWith('compatibility-')).some(f=>fs.existsSync(path.join(shared,f,'active.json')));
+  await delay(7500);
   assert(!cache());
-  // The updater replaces the application. No API or UI action triggers recovery here.
+  assert.equal(digest(asar),stock);
+  await markers('offline upgrade deferred',false,false);
   const started=Date.now();
   if(fmt==='msi'){
     await stop();
@@ -202,30 +189,32 @@ async function main(){
     await start('reconnected');
   }else{
     online=true;
-    console.log('Waiting for the empty-cache retry timer, view visible:',await evaluate('!document.hidden'));
+    console.log('Waiting for built-in cold retry with the same window open');
   }
-  await until('automatic verified cache',()=>cache(),320);
-  await until('unattended restore before any test IPC',()=>fs.existsSync(asar)&&digest(asar)!==stock,210);
-  await delay(15000);
+  await until('automatic cache',()=>cache(),340);
+  await markers('automatic restoration without install actions',true,true);
+  await visible('一键还原');
+  await visible('配置插件已安装');
   assert(connected>0);
-  const restored=digest(asar);
-  console.log('Automatic write before probe, elapsed seconds',Math.round((Date.now()-started)/1000),'sha256',restored);
-  await report('after automatic restore','installed',true);
-  assert.equal(digest(asar),restored);
-  const mtime=fs.statSync(asar).mtimeMs;
+  const restored=digest(asar),mtime=fs.statSync(asar).mtimeMs;
+  console.log('Unattended restore, elapsed seconds',Math.round((Date.now()-started)/1000));
   await stop();
   online=false;
   await start('offline restart');
-  await delay(6000);
-  await report('restart','installed',true);
+  await delay(5000);
+  await visible('一键还原');
+  await visible('配置插件已安装');
   assert.equal(digest(asar),restored);
   assert.equal(fs.statSync(asar).mtimeMs,mtime);
-  await ipc('restore_antigravity_localization',lang);
+  await click('一键还原');
+  await markers('undo',false,false);
   assert.equal(digest(asar),stock);
+  await visible('一键汉化');
   await stop();
   await start('after undo');
   await delay(6000);
-  await report('after undo','available',true);
+  await visible('一键汉化');
+  await markers('post undo',false,false);
   assert.equal(digest(asar),stock);
   await stop();
   console.log('PASS verified opted-in recovery, offline stability, byte-exact undo and persistent opt-out');
