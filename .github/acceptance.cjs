@@ -143,7 +143,7 @@ async function main(){
   assert(!fs.existsSync(shared),'shared profile was not empty');
   assert(!fs.existsSync(root),'existing client');
   fs.mkdirSync(path.dirname(root),{recursive:true});
-  fs.renameSync(path.join(dir,'2.40.0'),root);
+  fs.cpSync(path.join(dir,'2.40.0'),root,{recursive:true,errorOnExist:true,force:false});
   const original=digest(asar);
   const args={asarPath:asar},lang={...args,clearCaches:false};
   await start('empty');
@@ -160,8 +160,8 @@ async function main(){
   assert.notEqual(digest(asar),localized);
   console.log('First opt-in completed; both changed the client');
   await stop();
-  fs.renameSync(root,path.join(dir,'previous'));
-  fs.renameSync(path.join(dir,'2.41.3'),root);
+  fs.renameSync(root,path.join(path.dirname(root),'previous'));
+  fs.cpSync(path.join(dir,'2.41.3'),root,{recursive:true,errorOnExist:true,force:false});
   const stock=digest(asar);
   assert.notEqual(stock,original);
   console.log('Upgraded stock SHA256',stock);
